@@ -2966,7 +2966,9 @@ private final class FullScreenImageGalleryPageController: UIPageViewController,
     ) {
         self.originalLoadRequests = originalLoadRequests
         let previousFocusedID = self.focusedItemID
+        let previousItemIDs = self.items.map(\.id)
         let validIDs = Set(items.map(\.id))
+        let galleryMembershipChanged = previousItemIDs != items.map(\.id)
         self.items = items
         pageControllers = pageControllers.filter { validIDs.contains($0.key) }
 
@@ -2986,12 +2988,20 @@ private final class FullScreenImageGalleryPageController: UIPageViewController,
         self.focusedItemID = targetID
         guard targetID.isEmpty == false else { return }
 
-        // Same focused image after expand: keep the existing VC. Re-setting the
-        // page controller is what caused the content-area flash.
+        // Keep the focused page VC to avoid content flash, but still re-drive
+        // setViewControllers when the gallery membership changes. Otherwise
+        // UIPageViewController keeps the pre-expand before/after spine: if the
+        // user paged among summary images before full-floor load finished,
+        // swipes stay stuck after expand.
         if previousFocusedID == targetID,
            let current = viewControllers?.first as? FullScreenZoomImageController,
            current.itemID == targetID
         {
+            if galleryMembershipChanged {
+                UIView.performWithoutAnimation {
+                    setViewControllers([current], direction: .forward, animated: false)
+                }
+            }
             return
         }
 
