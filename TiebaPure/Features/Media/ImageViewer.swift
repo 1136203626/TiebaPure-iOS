@@ -2279,8 +2279,11 @@ enum ThreadImagePreviewPresenter {
         // search (search hits are often short threads that finish in one page).
         let threadID = thread.id
         let forumID = thread.forumID
+        let firstPostID = thread.firstPostID
         let sessionID = session.id
         let summaryCount = summaryGallery.count
+        let summarySnapshot = summaryGallery
+        let focusSnapshot = focusImage
         Task(priority: .userInitiated) {
             var collected: [ImageContent] = []
             var seen = Set<String>()
@@ -2295,16 +2298,12 @@ enum ThreadImagePreviewPresenter {
                 }
             }
 
-            func publishIfRicher() {
-                let shouldExpand = collected.count > lastPublishedCount
-                    || collected.contains(where: { ($0.sourceFloor ?? 1) > 1 })
-                guard shouldExpand, collected.isEmpty == false else { return }
-                lastPublishedCount = collected.count
-                ImagePreviewCoordinator.shared.expandActiveGallery(
-                    images: collected,
-                    focus: focusImage,
-                    sessionID: sessionID
-                )
+            func shouldPublishCurrentGallery() -> Bool {
+                collected.isEmpty == false
+                    && (
+                        collected.count > lastPublishedCount
+                        || collected.contains(where: { ($0.sourceFloor ?? 1) > 1 })
+                    )
             }
 
             do {
@@ -2326,7 +2325,17 @@ enum ThreadImagePreviewPresenter {
                             posts: threadPage.posts
                         )
                     )
-                    publishIfRicher()
+                    if shouldPublishCurrentGallery() {
+                        let snapshot = collected
+                        lastPublishedCount = snapshot.count
+                        await MainActor.run {
+                            ImagePreviewCoordinator.shared.expandActiveGallery(
+                                images: snapshot,
+                                focus: focusSnapshot,
+                                sessionID: sessionID
+                            )
+                        }
+                    }
                     hasMore = threadPage.hasMore
                     page += 1
                     if collected.count >= ThreadImageGalleryLoadPolicy.maximumImages {
@@ -2338,22 +2347,32 @@ enum ThreadImagePreviewPresenter {
             }
 
             if collected.isEmpty {
-                let fallback = summaryGallery.map { image -> ImageContent in
+                let fallback = summarySnapshot.map { image -> ImageContent in
                     if image.sourcePostID != nil { return image }
-                    if let firstPostID = thread.firstPostID {
+                    if let firstPostID {
                         return image.tagged(postID: firstPostID, floor: 1)
                     }
                     return image
                 }
                 if fallback.isEmpty == false {
+                    await MainActor.run {
+                        ImagePreviewCoordinator.shared.expandActiveGallery(
+                            images: fallback,
+                            focus: focusSnapshot,
+                            sessionID: sessionID
+                        )
+                    }
+                }
+            } else if shouldPublishCurrentGallery() {
+                let snapshot = collected
+                lastPublishedCount = snapshot.count
+                await MainActor.run {
                     ImagePreviewCoordinator.shared.expandActiveGallery(
-                        images: fallback,
-                        focus: focusImage,
+                        images: snapshot,
+                        focus: focusSnapshot,
                         sessionID: sessionID
                     )
                 }
-            } else {
-                publishIfRicher()
             }
         }
     }
