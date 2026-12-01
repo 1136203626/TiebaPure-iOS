@@ -2274,85 +2274,88 @@ enum ThreadImagePreviewPresenter {
         )
         ImagePreviewCoordinator.shared.present(session)
 
-        Task {
-            let fullGallery = await loadGallery(
-                threadID: thread.id,
-                forumID: thread.forumID,
-                account: account,
-                api: api,
-                fallback: summaryGallery,
-                firstPostID: thread.firstPostID
-            )
-            let shouldExpand = fullGallery.count > summaryGallery.count
-                || fullGallery.contains(where: { ($0.sourceFloor ?? 1) > 1 })
-            guard shouldExpand else { return }
-            ImagePreviewCoordinator.shared.expandActiveGallery(
-                images: fullGallery,
-                focus: focusImage,
-                sessionID: session.id
-            )
-        }
-    }
+        // Progressive full-floor load: expand as soon as each thread page yields a
+        // richer gallery. Waiting for all pages made home/forum feel slower than
+        // search (search hits are often short threads that finish in one page).
+        let threadID = thread.id
+        let forumID = thread.forumID
+        let sessionID = session.id
+        let summaryCount = summaryGallery.count
+        Task(priority: .userInitiated) {
+            var collected: [ImageContent] = []
+            var seen = Set<String>()
+            var lastPublishedCount = summaryCount
 
-    @MainActor
-    private static func loadGallery(
-        threadID: Int64,
-        forumID: Int64?,
-        account: Account?,
-        api: any TiebaAPIService,
-        fallback: [ImageContent],
-        firstPostID: UInt64?
-    ) async -> [ImageContent] {
-        var collected: [ImageContent] = []
-        var seen = Set<String>()
-
-        func appendUnique(_ images: [ImageContent]) {
-            for image in images {
-                let key = (image.originalURL ?? image.thumbnailURL)?.absoluteString
-                    ?? "img-\(image.width)-\(image.height)-\(image.sourcePostID ?? 0)"
-                guard seen.insert(key).inserted else { continue }
-                collected.append(image)
+            func appendUnique(_ images: [ImageContent]) {
+                for image in images {
+                    let key = (image.originalURL ?? image.thumbnailURL)?.absoluteString
+                        ?? "img-\(image.width)-\(image.height)-\(image.sourcePostID ?? 0)"
+                    guard seen.insert(key).inserted else { continue }
+                    collected.append(image)
+                }
             }
-        }
 
-        do {
-            var page = 1
-            var hasMore = true
-            while hasMore && page <= ThreadImageGalleryLoadPolicy.maximumPages {
-                let threadPage = try await api.threadPage(
-                    account: account,
-                    threadID: threadID,
-                    page: page,
-                    forumID: forumID,
-                    postID: nil,
-                    seeLz: false,
-                    sortType: .ascending
+            func publishIfRicher() {
+                let shouldExpand = collected.count > lastPublishedCount
+                    || collected.contains(where: { ($0.sourceFloor ?? 1) > 1 })
+                guard shouldExpand, collected.isEmpty == false else { return }
+                lastPublishedCount = collected.count
+                ImagePreviewCoordinator.shared.expandActiveGallery(
+                    images: collected,
+                    focus: focusImage,
+                    sessionID: sessionID
                 )
-                appendUnique(
-                    ThreadImageGalleryBuilder.images(
-                        mainPost: threadPage.mainPost,
-                        posts: threadPage.posts
+            }
+
+            do {
+                var page = 1
+                var hasMore = true
+                while hasMore && page <= ThreadImageGalleryLoadPolicy.maximumPages {
+                    let threadPage = try await api.threadPage(
+                        account: account,
+                        threadID: threadID,
+                        page: page,
+                        forumID: forumID,
+                        postID: nil,
+                        seeLz: false,
+                        sortType: .ascending
                     )
-                )
-                hasMore = threadPage.hasMore
-                page += 1
-                if collected.count >= ThreadImageGalleryLoadPolicy.maximumImages {
-                    break
+                    appendUnique(
+                        ThreadImageGalleryBuilder.images(
+                            mainPost: threadPage.mainPost,
+                            posts: threadPage.posts
+                        )
+                    )
+                    publishIfRicher()
+                    hasMore = threadPage.hasMore
+                    page += 1
+                    if collected.count >= ThreadImageGalleryLoadPolicy.maximumImages {
+                        break
+                    }
                 }
+            } catch {
+                // Keep whatever was already published; summary remains if nothing richer.
             }
-        } catch {
-        }
 
-        if collected.isEmpty {
-            return fallback.map { image in
-                if image.sourcePostID != nil { return image }
-                if let firstPostID {
-                    return image.tagged(postID: firstPostID, floor: 1)
+            if collected.isEmpty {
+                let fallback = summaryGallery.map { image -> ImageContent in
+                    if image.sourcePostID != nil { return image }
+                    if let firstPostID = thread.firstPostID {
+                        return image.tagged(postID: firstPostID, floor: 1)
+                    }
+                    return image
                 }
-                return image
+                if fallback.isEmpty == false {
+                    ImagePreviewCoordinator.shared.expandActiveGallery(
+                        images: fallback,
+                        focus: focusImage,
+                        sessionID: sessionID
+                    )
+                }
+            } else {
+                publishIfRicher()
             }
         }
-        return collected
     }
 }
 
