@@ -2833,11 +2833,15 @@ enum FullScreenImageMetadataSchedulingPolicy {
 }
 
 enum FullScreenImagePageResidencyPolicy {
-    /// UIKit may keep every page controller owned by the page-style TabView.
-    /// Bound decoded-image residency independently of that implementation
-    /// detail so long galleries retain only the visible page and its neighbors.
+    /// Actively load / show pages in this window (visible + immediate neighbors).
     static func retainsPage(pageIndex: Int, currentIndex: Int) -> Bool {
         abs(pageIndex - currentIndex) <= 1
+    }
+
+    /// Keep the last decoded bitmap a bit further out so swiping back does not
+    /// flash black while the pipeline rehydrates from cache.
+    static func keepsDecodedImage(pageIndex: Int, currentIndex: Int) -> Bool {
+        abs(pageIndex - currentIndex) <= 2
     }
 }
 
@@ -3152,6 +3156,9 @@ private final class FullScreenImageGalleryPageController: UIPageViewController,
         }
         focusedItemID = page.itemID
         onSelectItemID?(page.itemID)
+        // Ensure the settled page (and its neighbors via index change) restore
+        // content after a back-swipe from a far page that was hard-evicted.
+        page.updatePageResidencyFromParent()
     }
 }
 
@@ -3418,6 +3425,10 @@ private final class FullScreenZoomImageController: UIViewController,
         self.totalImageCount = max(totalImageCount, 1)
     }
 
+    func updatePageResidencyFromParent() {
+        updatePageResidency()
+    }
+
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
@@ -3585,6 +3596,14 @@ private final class FullScreenZoomImageController: UIViewController,
             .sink { [weak self] _ in
                 self?.updatePageResidency()
             }
+        updatePageResidency()
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        // UIPageViewController may re-show a cached page without a currentIndex
+        // change (e.g. cancelled interactive swipe). Re-assert content so the
+        // user never lands on a black frame.
         updatePageResidency()
     }
 
@@ -3814,29 +3833,45 @@ private final class FullScreenZoomImageController: UIViewController,
             return
         }
         startOriginalMetadataLoadingIfEligible()
-        startLoading()
+        // If the bitmap was soft-evicted (layer cleared, memory kept), put it
+        // back before hitting the network so back-swipes are not black.
+        if let resolvedImage, resolvedImageView.image == nil {
+            resolvedImageView.image = resolvedImage
+            updateResolvedImageVisibility(animated: false)
+            reportResolvedImageLayoutIfPossible()
+        }
+        startLoading(force: resolvedImageView.image == nil && resolvedImage == nil)
         startAutomaticResolutionUpgradeIfNeeded()
     }
 
     private func updatePageResidency() {
-        guard FullScreenImagePageResidencyPolicy.retainsPage(
+        let current = transitionState.currentIndex
+        if FullScreenImagePageResidencyPolicy.retainsPage(
             pageIndex: imageIndex,
-            currentIndex: transitionState.currentIndex
-        ) else {
-            evictInactivePageContent()
+            currentIndex: current
+        ) {
+            startLoadingIfEligible()
             return
         }
-        startLoadingIfEligible()
+        if FullScreenImagePageResidencyPolicy.keepsDecodedImage(
+            pageIndex: imageIndex,
+            currentIndex: current
+        ) {
+            softEvictInactivePageContent()
+            return
+        }
+        hardEvictInactivePageContent()
     }
 
-    private func evictInactivePageContent() {
+    /// Cancel in-flight work and detach the layer contents, but keep the last
+    /// decoded frame so returning to this page can restore instantly.
+    private func softEvictInactivePageContent() {
         loadTask?.cancel()
         loadTask = nil
         highResolutionLoadTask?.cancel()
         highResolutionLoadTask = nil
         metadataTask?.cancel()
         metadataTask = nil
-        didFinishMetadataRequest = false
         activityIndicator.stopAnimating()
         retryButton.isHidden = true
 
@@ -3844,16 +3879,27 @@ private final class FullScreenZoomImageController: UIViewController,
             setOriginalLoadState(originalURL == nil ? .unavailable : .available)
         }
         setOriginalLoadProgress(nil)
-        originalFileSize = nil
-        onOriginalFileSizeChange?(nil)
 
-        resolvedImage = nil
-        transitionImage = nil
-        didResolveAutomaticPreview = false
         resolvedImageView.image = nil
         didRevealResolvedImage = false
         resolvedImageView.alpha = 0
         placeholderImageView.alpha = placeholderImage == nil ? 0 : 1
+        // Keep resolvedImage / didResolveAutomaticPreview so restore is cheap.
+    }
+
+    private func hardEvictInactivePageContent() {
+        softEvictInactivePageContent()
+        didFinishMetadataRequest = false
+        originalFileSize = nil
+        onOriginalFileSizeChange?(nil)
+        resolvedImage = nil
+        transitionImage = nil
+        didResolveAutomaticPreview = false
+    }
+
+    // Backward-compatible name used by older call sites if any remain.
+    private func evictInactivePageContent() {
+        hardEvictInactivePageContent()
     }
 
     private func startOriginalMetadataLoadingIfEligible() {
@@ -3896,7 +3942,13 @@ private final class FullScreenZoomImageController: UIViewController,
     }
 
     private func startLoading(force: Bool = false) {
-        if force == false, didResolveAutomaticPreview || loadTask != nil { return }
+        // A page can be marked resolved yet still have a cleared layer after
+        // soft eviction; only skip when content is actually on screen (or a
+        // load is already in flight).
+        if force == false {
+            if loadTask != nil { return }
+            if didResolveAutomaticPreview, resolvedImageView.image != nil { return }
+        }
         loadTask?.cancel()
         retryButton.isHidden = true
         if placeholderImage == nil {
