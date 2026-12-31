@@ -2952,6 +2952,9 @@ private final class FullScreenImageGalleryPageController: UIPageViewController,
     private let prefetchesAdjacentPages: Bool
     private var items: [FullScreenImageItem] = []
     private var pageControllers: [String: FullScreenZoomImageController] = [:]
+    /// Survives page soft/hard eviction so back-swipes can restore without a
+    /// network race against residency churn.
+    private var decodedImageCache: [String: UIImage] = [:]
     private var focusedItemID: String = ""
     private var originalLoadRequests: [String: Int] = [:]
 
@@ -3039,6 +3042,13 @@ private final class FullScreenImageGalleryPageController: UIPageViewController,
 
     private func pageController(for itemID: String) -> FullScreenZoomImageController? {
         if let existing = pageControllers[itemID] {
+            if let index = items.firstIndex(where: { $0.id == itemID }) {
+                existing.updatePagingContext(imageIndex: index, totalImageCount: items.count)
+            }
+            if let cached = decodedImageCache[itemID] {
+                existing.restoreDecodedImage(cached)
+            }
+            existing.ensureVisibleContent()
             return existing
         }
         guard let index = items.firstIndex(where: { $0.id == itemID }) else { return nil }
@@ -3049,12 +3059,13 @@ private final class FullScreenImageGalleryPageController: UIPageViewController,
     }
 
     private func makePage(item: FullScreenImageItem, index: Int) -> FullScreenZoomImageController {
+        let cached = decodedImageCache[item.id] ?? item.placeholderImage
         let page = FullScreenZoomImageController(
             primaryURL: item.primaryURL,
             fallbackURL: item.fallbackURL,
             originalURL: item.originalURL,
             imageAspectRatio: item.imageAspectRatio,
-            placeholderImage: item.placeholderImage,
+            placeholderImage: cached,
             transitionState: transitionState,
             imageIndex: index,
             totalImageCount: items.count,
@@ -3071,6 +3082,9 @@ private final class FullScreenImageGalleryPageController: UIPageViewController,
             onAdjacentPageRequest: { _ in }
         )
         bindCallbacks(to: page, item: item, index: index)
+        if let cached = decodedImageCache[item.id] {
+            page.restoreDecodedImage(cached)
+        }
         page.requestOriginalImage(ifNewRequest: originalLoadRequests[item.id, default: 0])
         return page
     }
@@ -3082,6 +3096,7 @@ private final class FullScreenImageGalleryPageController: UIPageViewController,
     ) {
         let itemID = item.id
         page.onImageResolved = { [weak self] image, frame in
+            self?.decodedImageCache[itemID] = image
             self?.onImageResolved?(itemID, index, image, frame)
         }
         page.onOriginalLoadStateChange = { [weak self] state in
@@ -3145,6 +3160,20 @@ private final class FullScreenImageGalleryPageController: UIPageViewController,
 
     func pageViewController(
         _ pageViewController: UIPageViewController,
+        willTransitionTo pendingViewControllers: [UIViewController]
+    ) {
+        // Warm the destination before the interactive swipe settles so the user
+        // never lands on a black frame after a long back-swipe.
+        for case let page as FullScreenZoomImageController in pendingViewControllers {
+            if let cached = decodedImageCache[page.itemID] {
+                page.restoreDecodedImage(cached)
+            }
+            page.ensureVisibleContent()
+        }
+    }
+
+    func pageViewController(
+        _ pageViewController: UIPageViewController,
         didFinishAnimating finished: Bool,
         previousViewControllers: [UIViewController],
         transitionCompleted completed: Bool
@@ -3155,10 +3184,29 @@ private final class FullScreenImageGalleryPageController: UIPageViewController,
             return
         }
         focusedItemID = page.itemID
+        // Sync transition index immediately (do not wait for SwiftUI onChange)
+        // so residency checks on this page and neighbors use the real index.
+        if let index = items.firstIndex(where: { $0.id == page.itemID }) {
+            transitionState.setCurrentIndex(index)
+        }
         onSelectItemID?(page.itemID)
-        // Ensure the settled page (and its neighbors via index change) restore
-        // content after a back-swipe from a far page that was hard-evicted.
-        page.updatePageResidencyFromParent()
+        if let cached = decodedImageCache[page.itemID] {
+            page.restoreDecodedImage(cached)
+        }
+        page.ensureVisibleContent()
+        // Also restore immediate neighbors held in cache.
+        if let index = items.firstIndex(where: { $0.id == page.itemID }) {
+            for offset in [-1, 1] {
+                let neighbor = index + offset
+                guard items.indices.contains(neighbor) else { continue }
+                let neighborItem = items[neighbor]
+                guard let neighborPage = pageControllers[neighborItem.id] else { continue }
+                if let cached = decodedImageCache[neighborItem.id] {
+                    neighborPage.restoreDecodedImage(cached)
+                }
+                neighborPage.ensureVisibleContent()
+            }
+        }
     }
 }
 
@@ -3429,6 +3477,38 @@ private final class FullScreenZoomImageController: UIViewController,
         updatePageResidency()
     }
 
+    /// Reattach a previously decoded frame without a network round-trip.
+    func restoreDecodedImage(_ image: UIImage) {
+        resolvedImage = image
+        transitionImage = image
+        didResolveAutomaticPreview = true
+        resolvedImageView.image = image
+        updateResolvedImageVisibility(animated: false)
+        reportResolvedImageLayoutIfPossible()
+    }
+
+    /// Guarantee the page shows *something* when it is about to appear.
+    /// Used by UIPageViewController transition hooks where residency index
+    /// churn previously left a black UIImageView.
+    func ensureVisibleContent() {
+        if resolvedImageView.image != nil, didRevealResolvedImage {
+            return
+        }
+        if let resolvedImage {
+            restoreDecodedImage(resolvedImage)
+            return
+        }
+        if let placeholderImage {
+            placeholderImageView.image = placeholderImage
+            placeholderImageView.alpha = 1
+            resolvedImageView.alpha = 0
+            didRevealResolvedImage = false
+        }
+        // Always force a load when nothing is on screen — ignore adjacency
+        // gates that previously skipped reloads after a long back-swipe.
+        startLoading(force: resolvedImageView.image == nil)
+    }
+
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
@@ -3602,8 +3682,9 @@ private final class FullScreenZoomImageController: UIViewController,
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         // UIPageViewController may re-show a cached page without a currentIndex
-        // change (e.g. cancelled interactive swipe). Re-assert content so the
-        // user never lands on a black frame.
+        // change (e.g. cancelled interactive swipe). Force content back on
+        // screen before the frame is presented.
+        ensureVisibleContent()
         updatePageResidency()
     }
 
@@ -3850,17 +3931,17 @@ private final class FullScreenZoomImageController: UIViewController,
             pageIndex: imageIndex,
             currentIndex: current
         ) {
+            // Visible or neighbor: restore layer from memory, then load if needed.
+            if let resolvedImage, resolvedImageView.image == nil {
+                restoreDecodedImage(resolvedImage)
+            }
             startLoadingIfEligible()
             return
         }
-        if FullScreenImagePageResidencyPolicy.keepsDecodedImage(
-            pageIndex: imageIndex,
-            currentIndex: current
-        ) {
-            softEvictInactivePageContent()
-            return
-        }
-        hardEvictInactivePageContent()
+        // Far from the focused page: stop network work and detach the layer to
+        // save GPU memory, but KEEP resolvedImage so a later back-swipe can
+        // restore without depending on a cache race.
+        softEvictInactivePageContent()
     }
 
     /// Cancel in-flight work and detach the layer contents, but keep the last
@@ -3884,7 +3965,7 @@ private final class FullScreenZoomImageController: UIViewController,
         didRevealResolvedImage = false
         resolvedImageView.alpha = 0
         placeholderImageView.alpha = placeholderImage == nil ? 0 : 1
-        // Keep resolvedImage / didResolveAutomaticPreview so restore is cheap.
+        // Intentionally keep resolvedImage / didResolveAutomaticPreview.
     }
 
     private func hardEvictInactivePageContent() {
@@ -3892,14 +3973,14 @@ private final class FullScreenZoomImageController: UIViewController,
         didFinishMetadataRequest = false
         originalFileSize = nil
         onOriginalFileSizeChange?(nil)
-        resolvedImage = nil
-        transitionImage = nil
-        didResolveAutomaticPreview = false
+        // Do NOT clear resolvedImage here either — the gallery-level decoded
+        // cache is the source of truth, and clearing local state caused black
+        // frames when index churn raced with back-swipes.
     }
 
     // Backward-compatible name used by older call sites if any remain.
     private func evictInactivePageContent() {
-        hardEvictInactivePageContent()
+        softEvictInactivePageContent()
     }
 
     private func startOriginalMetadataLoadingIfEligible() {
@@ -3948,6 +4029,8 @@ private final class FullScreenZoomImageController: UIViewController,
         if force == false {
             if loadTask != nil { return }
             if didResolveAutomaticPreview, resolvedImageView.image != nil { return }
+        } else if loadTask != nil, resolvedImageView.image != nil {
+            return
         }
         loadTask?.cancel()
         retryButton.isHidden = true
