@@ -6,14 +6,6 @@
 
 基于 SwiftUI 的第三方百度贴吧客户端，支持 iOS 16.4 及更高版本。
 
-## 截图
-
-<p align="center">
-  <img src="docs/images/home-light.png" width="31%" alt="未登录访客首页" />
-  <img src="docs/images/thread-guest-light.png" width="31%" alt="未登录访客帖子详情" />
-  <img src="docs/images/search-light.png" width="31%" alt="未登录访客搜索结果" />
-</p>
-
 <p align="center"><sub>未登录访客模式下的公开内容</sub></p>
 
 ## 功能
